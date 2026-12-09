@@ -1,6 +1,5 @@
 import { useState } from "react";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { useForm, type FieldErrors, type Resolver } from "react-hook-form";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -42,9 +41,30 @@ function formatGamesPerPlayer(plan: AmericanFormatPlan): string {
     : `${plan.minGamesPerPlayer}–${plan.maxGamesPerPlayer}`;
 }
 
-interface TournamentSetupProps {
-  onComplete: (setup: TournamentSetup) => void;
-  onBack: () => void;
+/**
+ * Validates with `tournamentSetupSchema.safeParse` and maps the issues to
+ * react-hook-form field errors. Replaces @hookform/resolvers' zodResolver,
+ * which throws on zod 4 errors instead of reporting them, leaving the form
+ * without field messages and Continue silently disabled.
+ */
+const setupResolver: Resolver<TournamentSetup> = async (values) => {
+  const result = tournamentSetupSchema.safeParse(values);
+  if (result.success) return { values: result.data, errors: {} };
+
+  const errors: Record<string, { type: string; message: string }> = {};
+  for (const issue of result.error.issues) {
+    const field = issue.path.map(String).join(".");
+    // Keep the first message per field, as zod lists the most basic problem first.
+    if (field && !errors[field]) errors[field] = { type: issue.code, message: issue.message };
+  }
+  return { values: {}, errors: errors as FieldErrors<TournamentSetup> };
+};
+
+/** Field-level reasons the current values can't be submitted yet. */
+function setupProblems(values: unknown): string[] {
+  const result = tournamentSetupSchema.safeParse(values);
+  if (result.success) return [];
+  return Array.from(new Set(result.error.issues.map((issue) => issue.message)));
 }
 
 interface TournamentSetupProps {
@@ -57,7 +77,9 @@ export function TournamentSetup({ onComplete, onBack, initialData }: TournamentS
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const form = useForm<TournamentSetup>({
-    resolver: zodResolver(tournamentSetupSchema),
+    resolver: setupResolver,
+    // Show a field's message once the organiser leaves it, not only on submit.
+    mode: "onTouched",
     defaultValues: {
       name: initialData?.name || "",
       date: initialData?.date || "",
@@ -86,6 +108,8 @@ export function TournamentSetup({ onComplete, onBack, initialData }: TournamentS
 
   const watchedValues = form.watch();
   const plan = planAmericanFormat(watchedValues.playersCount, watchedValues.courtsCount);
+  const problems = setupProblems(watchedValues);
+  const continueDisabled = !!validationError || problems.length > 0;
 
   return (
     <CardContent className="p-8">
@@ -365,10 +389,21 @@ export function TournamentSetup({ onComplete, onBack, initialData }: TournamentS
               <Button
                 type="submit"
                 className="w-full bg-primary text-primary-foreground hover:bg-primary/90"
-                disabled={!!validationError || !form.formState.isValid}
+                disabled={continueDisabled}
+                aria-describedby={problems.length > 0 ? "setup-continue-hint" : undefined}
               >
                 Continue
               </Button>
+              {problems.length > 0 && (
+                <div id="setup-continue-hint" className="text-sm text-muted-foreground" data-testid="setup-continue-hint">
+                  <p>To continue, fix the following:</p>
+                  <ul className="mt-1 list-disc pl-5">
+                    {problems.map((problem) => (
+                      <li key={problem}>{problem}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </form>
           </Form>
         </div>

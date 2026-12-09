@@ -1,5 +1,16 @@
 import type { PlayerStats } from "./schema.js";
 import { scoreProgress } from "./tournament-lifecycle.js";
+import { assignRanks } from "./ranking.js";
+
+/**
+ * One player's final line. Stored as the tournament's `results`; older stored
+ * results may lack `rank`, `matchesDrawn` and `matchesLost`.
+ */
+export interface FinalStanding extends PlayerStats {
+  rank: number;
+  matchesDrawn: number;
+  matchesLost: number;
+}
 
 interface ScheduleMatch {
   gameNumber: number;
@@ -37,19 +48,22 @@ function scoresByGame(finalScores: readonly SavedScore[] | null | undefined): Ma
 }
 
 /**
- * Final standings from the stored schedule and saved scores, ranked by total
- * points, then name. Scores are keyed by game number; the schedule itself
- * never carries them.
+ * Standings from the stored schedule and saved scores, ranked by the shared
+ * rule in ranking.ts (points, then matches won; level players share a rank).
+ * A drawn match counts as neither a win nor a loss. Scores are keyed by game
+ * number; the schedule itself never carries them.
  */
-export function calculateFinalResults(tournament: CompletableTournament): PlayerStats[] {
+export function calculateFinalResults(tournament: CompletableTournament): FinalStanding[] {
   const scores = scoresByGame(tournament.finalScores);
-  const stats = new Map<string, PlayerStats>();
+  const stats = new Map<string, Omit<FinalStanding, "rank">>();
   const statsFor = (player: string) => {
     if (!stats.has(player)) {
       stats.set(player, {
         player,
         matchesPlayed: 0,
         matchesWon: 0,
+        matchesDrawn: 0,
+        matchesLost: 0,
         setsWon: 0,
         setsLost: 0,
         pointsFor: 0,
@@ -83,7 +97,10 @@ export function calculateFinalResults(tournament: CompletableTournament): Player
           if (own > other) {
             playerStats.matchesWon++;
             playerStats.setsWon++;
+          } else if (own === other) {
+            playerStats.matchesDrawn++;
           } else {
+            playerStats.matchesLost++;
             playerStats.setsLost++;
           }
         }
@@ -91,12 +108,12 @@ export function calculateFinalResults(tournament: CompletableTournament): Player
     }
   }
 
-  return [...stats.values()]
-    .map((playerStats) => ({
+  return assignRanks(
+    [...stats.values()].map((playerStats) => ({
       ...playerStats,
       winPercentage: playerStats.matchesPlayed > 0 ? (playerStats.matchesWon / playerStats.matchesPlayed) * 100 : 0,
-    }))
-    .sort((a, b) => b.totalPoints - a.totalPoints || a.player.localeCompare(b.player));
+    })),
+  );
 }
 
 /** The schedule with each match's saved score attached, for printing. */

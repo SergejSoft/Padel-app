@@ -18,6 +18,103 @@ import type { AmericanFormatConfig } from "../shared/tournament-types.js";
 import { buildDuplicateTournament, type DuplicateTournamentOptions } from "../shared/tournament-duplicate.js";
 import { nanoid } from "nanoid";
 import { buildParticipantRegistrationPredicate } from "./participant-query.js";
+import { playerNameKey } from "../shared/tournament-input.js";
+
+/** Optimistic-concurrency guard: the write only applies while the row still matches. */
+export interface TournamentWriteGuard {
+  status?: string;
+  finalScores?: unknown[] | null;
+}
+
+export type StatusTarget = "active" | "cancelled" | "archived";
+
+export type StatusChangeResult =
+  | { ok: true; tournament: Tournament }
+  | { ok: false; status: 404 | 409; error: string };
+
+type StatusPlanInput = Pick<
+  Tournament,
+  "status" | "results" | "tournamentMode" | "schedule" | "registrationId" | "registeredParticipants" | "maxParticipants" | "playersCount"
+>;
+
+/**
+ * Registration is open (or full) only for a registration-mode tournament
+ * that has a link and no schedule yet; anything else is closed.
+ */
+export function recomputedRegistrationStatus(t: Omit<StatusPlanInput, "status" | "results">): RegistrationStatus {
+  const hasSchedule = Array.isArray(t.schedule) && t.schedule.length > 0;
+  if (t.tournamentMode !== TOURNAMENT_CONFIG.TOURNAMENT_MODE.SELF_REGISTRATION || hasSchedule || !t.registrationId) {
+    return TOURNAMENT_CONFIG.REGISTRATION_STATUS.CLOSED;
+  }
+  const participantCount = t.registeredParticipants?.length ?? 0;
+  const capacity = t.maxParticipants ?? t.playersCount;
+  return participantCount >= capacity
+    ? TOURNAMENT_CONFIG.REGISTRATION_STATUS.FULL
+    : TOURNAMENT_CONFIG.REGISTRATION_STATUS.OPEN;
+}
+
+/**
+ * Which column updates a status change needs, or why it is not allowed.
+ * `null` updates mean "nothing to change" (already in the target state).
+ */
+export function planStatusChange(
+  existing: StatusPlanInput,
+  target: StatusTarget,
+): { ok: true; updates: Partial<typeof tournaments.$inferInsert> | null } | { ok: false; error: string } {
+  const { STATUS, REGISTRATION_STATUS } = TOURNAMENT_CONFIG;
+  const from = existing.status;
+
+  if (target === STATUS.ARCHIVED) {
+    if (from === STATUS.ARCHIVED) return { ok: true, updates: null };
+    return { ok: true, updates: { status: STATUS.ARCHIVED, registrationStatus: REGISTRATION_STATUS.CLOSED } };
+  }
+
+  if (target === STATUS.CANCELLED) {
+    if (from === STATUS.CANCELLED) return { ok: true, updates: null };
+    if (from !== STATUS.ACTIVE) {
+      return { ok: false, error: `A ${from} tournament cannot be cancelled` };
+    }
+    return { ok: true, updates: { status: STATUS.CANCELLED, registrationStatus: REGISTRATION_STATUS.CLOSED } };
+  }
+
+  // target === active
+  if (from === STATUS.ACTIVE) return { ok: true, updates: null };
+  if (from === STATUS.COMPLETED) {
+    // Reopen for corrections: results are withdrawn until it is completed
+    // again. The leaderboard link is kept and reused on the next completion.
+    return {
+      ok: true,
+      updates: {
+        status: STATUS.ACTIVE,
+        results: null,
+        completedAt: null,
+        registrationStatus: recomputedRegistrationStatus(existing),
+      },
+    };
+  }
+  if (from === STATUS.ARCHIVED && existing.results) {
+    return { ok: true, updates: { status: STATUS.COMPLETED, registrationStatus: REGISTRATION_STATUS.CLOSED } };
+  }
+  // archived without results, cancelled, or legacy "past"
+  return {
+    ok: true,
+    updates: { status: STATUS.ACTIVE, registrationStatus: recomputedRegistrationStatus(existing) },
+  };
+}
+
+/** SQL that is true while final_scores still equals the given snapshot. */
+function finalScoresEqual(snapshot: unknown[] | null | undefined) {
+  return sql`COALESCE(${tournaments.finalScores}, '[]'::json)::jsonb = ${JSON.stringify(snapshot ?? [])}::jsonb`;
+}
+
+/** final_scores without the entry for one game, as jsonb. */
+function finalScoresWithout(gameNumber: number) {
+  return sql`COALESCE((
+    SELECT jsonb_agg(e)
+    FROM jsonb_array_elements(COALESCE(${tournaments.finalScores}, '[]'::json)::jsonb) AS e
+    WHERE e->>'gameNumber' IS DISTINCT FROM ${String(gameNumber)}
+  ), '[]'::jsonb)`;
+}
 
 export interface IStorage {
   // User profile and role operations
@@ -41,12 +138,13 @@ export interface IStorage {
   getTournamentsByOrganizer(organizerId: string): Promise<Tournament[]>;
   getTournamentsForManager(userId: string, email?: string | null): Promise<Tournament[]>;
   claimCoOrganizerByEmail(user: User): Promise<User>;
-  updateTournament(id: number, tournament: Partial<InsertTournament>): Promise<Tournament | undefined>;
+  updateTournament(id: number, tournament: Partial<InsertTournament>, expected?: TournamentWriteGuard): Promise<Tournament | undefined>;
   updateTournamentStatus(id: number, status: string): Promise<Tournament | undefined>;
+  changeTournamentStatus(id: number, target: StatusTarget): Promise<StatusChangeResult>;
   updateTournamentScores(id: number, gameNumber: number, team1Score: number, team2Score: number, updatedBy: string): Promise<Tournament | undefined>;
   clearTournamentScore(id: number, gameNumber: number): Promise<Tournament | undefined>;
   clearAllTournamentScores(id: number): Promise<Tournament | undefined>;
-  completeTournament(id: number, finalResults: any[]): Promise<Tournament | undefined>;
+  completeTournament(id: number, finalResults: any[], scoresSnapshot?: unknown[] | null): Promise<Tournament | undefined>;
   getTournamentByLeaderboardId(leaderboardId: string): Promise<Tournament | undefined>;
   generateLeaderboardId(tournamentId: number): Promise<string>;
   archiveTournament(id: number): Promise<Tournament | undefined>;
@@ -143,27 +241,34 @@ export class DatabaseStorage implements IStorage {
     return finalSlug;
   }
 
+  /**
+   * Legacy wrapper kept for callers that only know the target status.
+   * Returns undefined when the tournament is missing or the change is refused.
+   */
   async updateTournamentStatus(id: number, status: string): Promise<Tournament | undefined> {
-    const existing = await this.getTournament(id);
-    if (!existing) return undefined;
+    const result = await this.changeTournamentStatus(id, status as StatusTarget);
+    return result.ok ? result.tournament : undefined;
+  }
 
-    const updates: Partial<typeof tournaments.$inferInsert> = { status };
-    if (status === TOURNAMENT_CONFIG.STATUS.CANCELLED || status === TOURNAMENT_CONFIG.STATUS.ARCHIVED) {
-      updates.registrationStatus = TOURNAMENT_CONFIG.REGISTRATION_STATUS.CLOSED;
-    } else if (status === TOURNAMENT_CONFIG.STATUS.ACTIVE && existing.registrationId) {
-      const participantCount = existing.registeredParticipants?.length ?? 0;
-      const capacity = existing.maxParticipants ?? existing.playersCount;
-      updates.registrationStatus = participantCount >= capacity
-        ? TOURNAMENT_CONFIG.REGISTRATION_STATUS.FULL
-        : TOURNAMENT_CONFIG.REGISTRATION_STATUS.OPEN;
-    }
+  /**
+   * Applies a lifecycle transition (see planStatusChange). The write only
+   * lands if the status has not changed since it was read.
+   */
+  async changeTournamentStatus(id: number, target: StatusTarget): Promise<StatusChangeResult> {
+    const existing = await this.getTournament(id);
+    if (!existing) return { ok: false, status: 404, error: "Tournament not found" };
+
+    const plan = planStatusChange(existing, target);
+    if (!plan.ok) return { ok: false, status: 409, error: plan.error };
+    if (!plan.updates) return { ok: true, tournament: existing };
 
     const [tournament] = await db
       .update(tournaments)
-      .set(updates)
-      .where(eq(tournaments.id, id))
+      .set(plan.updates)
+      .where(and(eq(tournaments.id, id), eq(tournaments.status, existing.status)))
       .returning();
-    return tournament;
+    if (!tournament) return { ok: false, status: 409, error: "The tournament changed meanwhile, try again" };
+    return { ok: true, tournament };
   }
 
   async getAllTournaments(): Promise<Tournament[]> {
@@ -396,26 +501,22 @@ export class DatabaseStorage implements IStorage {
     return (await this.setUserRole(user.id, "organizer")) ?? user;
   }
 
-  async updateTournament(id: number, tournamentData: Partial<InsertTournament>): Promise<Tournament | undefined> {
-    // If players are being updated, we need to update the schedule as well
-    if (tournamentData.players && !tournamentData.schedule) {
-      const existingTournament = await this.getTournament(id);
-      if (existingTournament && existingTournament.schedule) {
-        // Update player names in the schedule
-        const updatedSchedule = this.updatePlayerNamesInSchedule(
-          existingTournament.schedule,
-          existingTournament.players as string[],
-          tournamentData.players as string[]
-        );
-        tournamentData.schedule = updatedSchedule;
-      }
-    }
-
+  /**
+   * Writes the given fields. The caller supplies the final schedule when
+   * players change (see planTournamentEdit); names are never re-mapped here.
+   * With `expected`, the write only applies while status and saved scores
+   * still match, and returns undefined otherwise.
+   */
+  async updateTournament(
+    id: number,
+    tournamentData: Partial<InsertTournament>,
+    expected?: TournamentWriteGuard,
+  ): Promise<Tournament | undefined> {
     const updateData: any = {};
     if (tournamentData.name) updateData.name = tournamentData.name;
-    if (tournamentData.date) updateData.date = tournamentData.date;
-    if (tournamentData.time) updateData.time = tournamentData.time;
-    if (tournamentData.location) updateData.location = tournamentData.location;
+    if (tournamentData.date !== undefined) updateData.date = tournamentData.date || null;
+    if (tournamentData.time !== undefined) updateData.time = tournamentData.time || null;
+    if (tournamentData.location !== undefined) updateData.location = tournamentData.location || null;
     // An empty string clears the price (free tournament); undefined leaves it alone
     if (tournamentData.price !== undefined) {
       updateData.price = tournamentData.price === "" ? null : tournamentData.price;
@@ -440,38 +541,16 @@ export class DatabaseStorage implements IStorage {
       return await this.getTournament(id);
     }
 
+    const conditions = [eq(tournaments.id, id)];
+    if (expected?.status !== undefined) conditions.push(eq(tournaments.status, expected.status));
+    if (expected?.finalScores !== undefined) conditions.push(finalScoresEqual(expected.finalScores));
+
     const [tournament] = await db
       .update(tournaments)
       .set(updateData)
-      .where(eq(tournaments.id, id))
+      .where(and(...conditions))
       .returning();
     return tournament;
-  }
-
-  private updatePlayerNamesInSchedule(schedule: any[], oldPlayers: string[], newPlayers: string[]): any[] {
-    // Create a mapping from old names to new names
-    const nameMapping: { [key: string]: string } = {};
-    oldPlayers.forEach((oldName, index) => {
-      if (index < newPlayers.length) {
-        nameMapping[oldName] = newPlayers[index];
-      }
-    });
-
-    // Update the schedule with new player names
-    return schedule.map(round => ({
-      ...round,
-      matches: round.matches.map((match: any) => ({
-        ...match,
-        team1: [
-          nameMapping[match.team1[0]] || match.team1[0],
-          nameMapping[match.team1[1]] || match.team1[1]
-        ],
-        team2: [
-          nameMapping[match.team2[0]] || match.team2[0],
-          nameMapping[match.team2[1]] || match.team2[1]
-        ]
-      }))
-    }));
   }
 
   async archiveTournament(id: number): Promise<Tournament | undefined> {
@@ -529,71 +608,67 @@ export class DatabaseStorage implements IStorage {
     );
   }
 
+  /**
+   * Saves one game's score in a single UPDATE, so parallel saves for
+   * different games never overwrite each other. Only active tournaments
+   * accept scores; returns undefined when no row was updated (missing or not
+   * active), and the caller re-reads to tell which.
+   */
   async updateTournamentScores(id: number, gameNumber: number, team1Score: number, team2Score: number, updatedBy: string): Promise<Tournament | undefined> {
-    const tournament = await this.getTournament(id);
-    if (!tournament) return undefined;
-
-    // Get existing scores or initialize empty array
-    const existingScores = tournament.finalScores || [];
-    
-    // Find existing score for this game or create new one
-    const scoreIndex = existingScores.findIndex((score: any) => score.gameNumber === gameNumber);
     const scoreEntry = {
       gameNumber,
       team1Score,
       team2Score,
       updatedAt: new Date().toISOString(),
-      updatedBy
+      updatedBy,
     };
 
-    if (scoreIndex >= 0) {
-      existingScores[scoreIndex] = scoreEntry;
-    } else {
-      existingScores.push(scoreEntry);
-    }
-
     const [updatedTournament] = await db
       .update(tournaments)
-      .set({ finalScores: existingScores })
-      .where(eq(tournaments.id, id))
-      .returning();
-
-    return updatedTournament;
-  }
-
-  /**
-   * Removes one game's score so it can be entered again. Any published
-   * results are cleared too, since they no longer reflect the scores.
-   */
-  async clearTournamentScore(id: number, gameNumber: number): Promise<Tournament | undefined> {
-    const tournament = await this.getTournament(id);
-    if (!tournament) return undefined;
-
-    const remaining = (tournament.finalScores || []).filter(
-      (score: any) => score.gameNumber !== gameNumber,
-    );
-
-    const [updatedTournament] = await db
-      .update(tournaments)
-      .set({ finalScores: remaining, results: null })
-      .where(eq(tournaments.id, id))
-      .returning();
-
-    return updatedTournament;
-  }
-
-  async clearAllTournamentScores(id: number): Promise<Tournament | undefined> {
-    const [updatedTournament] = await db
-      .update(tournaments)
-      .set({ finalScores: [], results: null })
-      .where(eq(tournaments.id, id))
+      .set({
+        finalScores: sql`(${finalScoresWithout(gameNumber)} || ${JSON.stringify([scoreEntry])}::jsonb)::json`,
+      })
+      .where(and(eq(tournaments.id, id), eq(tournaments.status, TOURNAMENT_CONFIG.STATUS.ACTIVE)))
       .returning();
 
     return updatedTournament || undefined;
   }
 
-  /** Marks a tournament completed. Never touches the schedule or saved scores. */
-  async completeTournament(id: number, finalResults: any[]): Promise<Tournament | undefined> {
+  /** Removes one game's score so it can be entered again (active tournaments only). */
+  async clearTournamentScore(id: number, gameNumber: number): Promise<Tournament | undefined> {
+    const [updatedTournament] = await db
+      .update(tournaments)
+      .set({ finalScores: sql`(${finalScoresWithout(gameNumber)})::json`, results: null })
+      .where(and(eq(tournaments.id, id), eq(tournaments.status, TOURNAMENT_CONFIG.STATUS.ACTIVE)))
+      .returning();
+
+    return updatedTournament || undefined;
+  }
+
+  /** Removes every saved score (active tournaments only). */
+  async clearAllTournamentScores(id: number): Promise<Tournament | undefined> {
+    const [updatedTournament] = await db
+      .update(tournaments)
+      .set({ finalScores: [], results: null })
+      .where(and(eq(tournaments.id, id), eq(tournaments.status, TOURNAMENT_CONFIG.STATUS.ACTIVE)))
+      .returning();
+
+    return updatedTournament || undefined;
+  }
+
+  /**
+   * Marks an active tournament completed. Never touches the schedule or saved
+   * scores. With a scores snapshot, it only completes if the saved scores are
+   * still exactly the ones the results were computed from. Returns undefined
+   * when no row was updated.
+   */
+  async completeTournament(id: number, finalResults: any[], scoresSnapshot?: unknown[] | null): Promise<Tournament | undefined> {
+    const conditions = [eq(tournaments.id, id)];
+    if (scoresSnapshot !== undefined) {
+      conditions.push(eq(tournaments.status, TOURNAMENT_CONFIG.STATUS.ACTIVE));
+      conditions.push(finalScoresEqual(scoresSnapshot));
+    }
+
     const [updatedTournament] = await db
       .update(tournaments)
       .set({
@@ -602,10 +677,10 @@ export class DatabaseStorage implements IStorage {
         completedAt: new Date(),
         leaderboardId: sql`coalesce(${tournaments.leaderboardId}, ${nanoid(16)})`,
       })
-      .where(eq(tournaments.id, id))
+      .where(and(...conditions))
       .returning();
 
-    return updatedTournament;
+    return updatedTournament || undefined;
   }
 
   // Self-registration implementations
@@ -646,6 +721,8 @@ export class DatabaseStorage implements IStorage {
           ELSE ${TOURNAMENT_CONFIG.REGISTRATION_STATUS.OPEN}
         END
       WHERE ${tournaments.registrationId} = ${registrationId}
+        AND ${tournaments.tournamentMode} = ${TOURNAMENT_CONFIG.TOURNAMENT_MODE.SELF_REGISTRATION}
+        AND ${tournaments.status} = ${TOURNAMENT_CONFIG.STATUS.ACTIVE}
         AND ${tournaments.registrationStatus} = ${TOURNAMENT_CONFIG.REGISTRATION_STATUS.OPEN}
         AND (${tournaments.registrationDeadline} IS NULL OR ${tournaments.registrationDeadline} > NOW())
         AND json_array_length(COALESCE(${tournaments.registeredParticipants}, '[]'::json))
@@ -653,7 +730,7 @@ export class DatabaseStorage implements IStorage {
         AND NOT EXISTS (
           SELECT 1
           FROM json_array_elements(COALESCE(${tournaments.registeredParticipants}, '[]'::json)) AS existing
-          WHERE lower(existing->>'name') = lower(${participant.name})
+          WHERE lower(regexp_replace(btrim(existing->>'name'), '[[:space:]]+', ' ', 'g')) = ${playerNameKey(participant.name)}
         )
       RETURNING ${tournaments.id}
     `);
@@ -674,9 +751,8 @@ export class DatabaseStorage implements IStorage {
       throw new Error("Tournament is full");
     }
 
-    const nameTaken = currentParticipants.some(
-      p => p.name.toLowerCase() === participant.name.toLowerCase()
-    );
+    const nameKey = playerNameKey(participant.name);
+    const nameTaken = currentParticipants.some(p => playerNameKey(p.name) === nameKey);
     if (nameTaken) {
       throw new Error("A player with this name is already registered");
     }
@@ -811,6 +887,9 @@ export class DatabaseStorage implements IStorage {
 
     // Converting twice would regenerate the schedule and orphan any scores
     // already recorded against the first one.
+    if (tournament.status !== TOURNAMENT_CONFIG.STATUS.ACTIVE) {
+      throw new Error(`A ${tournament.status} tournament cannot be converted. Reactivate it first.`);
+    }
     const hasSchedule = Array.isArray(tournament.schedule) && tournament.schedule.length > 0;
     if (tournament.tournamentMode !== TOURNAMENT_CONFIG.TOURNAMENT_MODE.SELF_REGISTRATION || hasSchedule) {
       throw new Error('This tournament already has a schedule. Edit players in Manage if you need to regenerate it.');
@@ -847,6 +926,9 @@ export class DatabaseStorage implements IStorage {
         players: playerNames as any,
         playersCount: playerNames.length, // capacity may exceed actual sign-ups
         schedule: rounds as any,
+        // Scores saved before a schedule existed cannot belong to these games
+        finalScores: [],
+        results: null,
         tournamentMode: TOURNAMENT_CONFIG.TOURNAMENT_MODE.FIXED_PLAYERS,
         registrationStatus: TOURNAMENT_CONFIG.REGISTRATION_STATUS.CLOSED
       })

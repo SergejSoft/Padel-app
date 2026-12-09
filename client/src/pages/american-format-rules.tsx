@@ -71,6 +71,14 @@ export default function AmericanFormatRules() {
                 <span className="text-primary">•</span>
                 The player with the highest individual score is declared the tournament winner.
               </li>
+              <li className="flex items-start gap-2">
+                <span className="text-primary">•</span>
+                Ties: players on equal points are separated by matches won. A drawn match (for example 12–12) counts as a draw, not a win. Players level on both points and wins share the place.
+              </li>
+              <li className="flex items-start gap-2">
+                <span className="text-primary">•</span>
+                If a shared place falls across the top-4 cut, the tied players are listed together and the organiser decides who plays the championship final.
+              </li>
             </ul>
           </CardContent>
         </Card>
@@ -221,7 +229,7 @@ export default function AmericanFormatRules() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="text-xs">✅ Winner</Badge>
-                  <span className="text-sm text-muted-foreground">Most cumulative points wins</span>
+                  <span className="text-sm text-muted-foreground">Most cumulative points wins; ties go to most matches won</span>
                 </div>
               </div>
             </div>
@@ -237,8 +245,8 @@ export default function AmericanFormatRules() {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="text-center">
                 <div className="text-2xl mb-2">🔝</div>
-                <h4 className="font-semibold mb-1">Everyone plays together</h4>
-                <p className="text-sm text-muted-foreground">No one sits out</p>
+                <h4 className="font-semibold mb-1">Everyone plays the same amount</h4>
+                <p className="text-sm text-muted-foreground">When the players don't fill the courts exactly, some sit out each round, but everyone still plays the same number of games</p>
               </div>
               <div className="text-center">
                 <div className="text-2xl mb-2">⚖️</div>

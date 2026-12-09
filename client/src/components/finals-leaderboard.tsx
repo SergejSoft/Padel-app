@@ -4,18 +4,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Trophy, Medal, Award, Crown, Radio, CheckCircle2 } from "lucide-react";
 import { cn } from "@/lib/utils";
-
-interface PlayerScore {
-  player: string;
-  totalPoints: number;
-  gamesPlayed: number;
-  averageScore: number;
-}
+import type { FinalStanding } from "@shared/final-results";
+import { FINALS_GROUP_SIZE, RANKING_RULE, assignRanks, cutTieNotice, finalsGroups } from "@shared/ranking";
 
 interface FinalsLeaderboardProps {
   isOpen: boolean;
   onClose: () => void;
-  playerScores: PlayerScore[];
+  /** Standings from calculateFinalResults: already ranked by the shared rule. */
+  standings: readonly FinalStanding[];
   tournamentName: string;
   /** Games with a saved score; used to label the standings as live or final. */
   gamesScored?: number;
@@ -25,39 +21,23 @@ interface FinalsLeaderboardProps {
   canSaveResults?: boolean;
 }
 
-const FINALISTS = 4;
-
-/**
- * Ranks every player by accumulated team points. Ties share a rank, so two
- * players on 84 points are both 3rd and the next player is 5th.
- */
-export function rankPlayers(playerScores: readonly PlayerScore[]): Array<PlayerScore & { rank: number }> {
-  const sorted = [...playerScores].sort(
-    (a, b) => b.totalPoints - a.totalPoints || a.player.localeCompare(b.player),
-  );
-  const ranked: Array<PlayerScore & { rank: number }> = [];
-  sorted.forEach((player, index) => {
-    const previous = ranked[index - 1];
-    const rank = previous && previous.totalPoints === player.totalPoints ? previous.rank : index + 1;
-    ranked.push({ ...player, rank });
-  });
-  return ranked;
-}
-
 export function FinalsLeaderboard({
   isOpen,
   onClose,
-  playerScores,
+  standings,
   tournamentName,
   gamesScored,
   totalGames,
   onSaveResults,
   canSaveResults = false,
 }: FinalsLeaderboardProps) {
-  const ranked = rankPlayers(playerScores);
+  // Re-ranking is a no-op for calculateFinalResults output, and keeps the view
+  // correct for any caller that passes rows in another order.
+  const ranked = assignRanks(standings);
   const knowsProgress = typeof gamesScored === "number" && typeof totalGames === "number" && totalGames > 0;
   const isFinal = !knowsProgress || gamesScored >= totalGames;
-  const hasConsolation = ranked.length >= FINALISTS * 2;
+  const groups = finalsGroups(ranked);
+  const hasConsolation = groups.consolation.length > 0;
 
   const getRankIcon = (rank: number) => {
     switch (rank) {
@@ -69,10 +49,10 @@ export function FinalsLeaderboard({
     }
   };
 
-  const groupFor = (rank: number): "top" | "consolation" | "rest" => {
+  const groupFor = (player: FinalStanding): "top" | "consolation" | "rest" => {
     if (!isFinal) return "rest";
-    if (rank <= FINALISTS) return "top";
-    if (hasConsolation && rank <= FINALISTS * 2) return "consolation";
+    if (groups.championship.some((row) => row.player === player.player)) return "top";
+    if (groups.consolation.some((row) => row.player === player.player)) return "consolation";
     return "rest";
   };
 
@@ -98,16 +78,16 @@ export function FinalsLeaderboard({
             )}
           </DialogTitle>
           <DialogDescription>
-            {isFinal
-              ? "Players ranked by total points collected with their teams across the tournament."
-              : "Standings update as scores are saved. Players who have played fewer games so far may still catch up."}
+            {RANKING_RULE}
+            {!isFinal && " Standings update as scores are saved. Players who have played fewer games so far may still catch up."}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
           <ol className="space-y-2" aria-label="Standings">
             {ranked.map((player) => {
-              const group = groupFor(player.rank);
+              const group = groupFor(player);
+              const average = player.matchesPlayed > 0 ? player.totalPoints / player.matchesPlayed : 0;
               return (
                 <li key={player.player}>
                   <Card
@@ -123,7 +103,8 @@ export function FinalsLeaderboard({
                           <div className="min-w-0">
                             <div className="truncate font-semibold">{player.player}</div>
                             <div className="text-sm text-muted-foreground">
-                              {player.gamesPlayed} {player.gamesPlayed === 1 ? "game" : "games"} · avg {player.averageScore.toFixed(1)}
+                              {player.matchesPlayed} {player.matchesPlayed === 1 ? "game" : "games"} ·{" "}
+                              {player.matchesWon}W-{player.matchesDrawn}D-{player.matchesLost}L · avg {average.toFixed(1)}
                             </div>
                           </div>
                         </div>
@@ -139,19 +120,24 @@ export function FinalsLeaderboard({
             })}
           </ol>
 
-          {isFinal && ranked.length >= FINALISTS && (
+          {isFinal && ranked.length >= FINALS_GROUP_SIZE && (
             <Card className="bg-blue-50/50 border-blue-200">
               <CardContent className="space-y-1 p-4 text-sm text-blue-800">
                 <div>
-                  <strong className="text-green-800">Championship finals:</strong> top {FINALISTS} players
+                  <strong className="text-green-800">Championship finals:</strong> top {FINALS_GROUP_SIZE} players
                   (highlighted green) play for 1st to 4th place.
                 </div>
                 {hasConsolation && (
                   <div>
                     <strong className="text-orange-800">Consolation finals:</strong> players ranked
-                    {" "}{FINALISTS + 1} to {FINALISTS * 2} (highlighted orange) play for 5th to 8th place.
+                    {" "}{FINALS_GROUP_SIZE + 1}th to {FINALS_GROUP_SIZE * 2}th (highlighted orange) play for 5th to 8th place.
                   </div>
                 )}
+                {groups.cutTies.map((tie) => (
+                  <div key={tie.cut} className="font-medium text-amber-800">
+                    {cutTieNotice(tie)}
+                  </div>
+                ))}
               </CardContent>
             </Card>
           )}

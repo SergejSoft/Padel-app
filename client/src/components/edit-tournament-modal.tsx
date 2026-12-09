@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { useLocation } from "wouter";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,6 +24,7 @@ import {
   Copy,
   CopyPlus,
   Download,
+  Info,
   Loader2,
   Play,
   RefreshCw,
@@ -35,12 +36,12 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { getPublicAppUrl } from "@/lib/public-url";
-import { generateAmericanFormat } from "@/lib/american-format";
 import { generateTournamentPDF } from "@/lib/pdf-generator";
 import RegistrationManagement from "@/components/registration-management";
 import { DuplicateTournamentDialog } from "@/components/duplicate-tournament-dialog";
 import { useCompleteTournament } from "@/hooks/use-complete-tournament";
 import { completionBlocker } from "@shared/final-results";
+import { scoreProgress } from "@shared/tournament-lifecycle";
 import {
   Select,
   SelectContent,
@@ -113,7 +114,10 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
 
   const isRegistrationMode = tournament?.tournamentMode === "registration";
   const hasSchedule = Array.isArray(tournament?.schedule) && tournament.schedule.length > 0;
-  const hasRecordedScores = Array.isArray(tournament?.finalScores) && tournament.finalScores.length > 0;
+  // Only scores for games in the current schedule count.
+  const scoredGames = tournament ? scoreProgress(tournament).scored : 0;
+  const hasRecordedScores = scoredGames > 0;
+  const isActive = tournament?.status === "active";
   const completeMutation = useCompleteTournament();
   const completeBlocker = tournament ? completionBlocker(tournament as any) : null;
 
@@ -125,13 +129,16 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
         : await apiRequest("PATCH", `/api/tournaments/${tournament.id}/status`, { status: action });
       return response.json();
     },
-    onSuccess: (_data, variables) => {
+    onSuccess: (data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/shared"] });
+      // Restoring an archived tournament may bring it back as completed.
+      const newStatus = (data as Partial<Tournament> | undefined)?.status ?? variables.action;
       toast({
         title: variables.action === "archived" ? "Tournament archived" : "Tournament status updated",
         description: variables.action === "archived"
           ? "The tournament remains safely stored in your archive."
-          : `Tournament is now ${variables.action}.`,
+          : `Tournament is now ${newStatus}.`,
       });
       if (variables.action === "archived") onClose();
     },
@@ -140,24 +147,37 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
     },
   });
 
+  const reopenMutation = useMutation({
+    mutationFn: async () => {
+      if (!tournament) return;
+      const response = await apiRequest("PATCH", `/api/tournaments/${tournament.id}/status`, { status: "active" });
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/shared"] });
+      toast({
+        title: "Tournament reopened",
+        description: "Scores can be corrected now. Mark it complete again to publish the results.",
+      });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Could not reopen tournament", description: error.message, variant: "destructive" });
+    },
+  });
+
   const regenerateScheduleMutation = useMutation({
     mutationFn: async () => {
       if (!tournament || !hasSchedule || hasRecordedScores) return;
-
-      const schedule = generateAmericanFormat({
-        players: tournament.players,
-        courts: tournament.courtsCount,
-        pointsPerMatch: tournament.pointsPerMatch,
-      });
+      // The server builds the new schedule from the current players and courts.
       const response = await apiRequest("PUT", `/api/tournaments/${tournament.id}`, {
-        schedule,
-        finalScores: [],
-        results: null,
+        regenerateSchedule: true,
       });
       return response.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/shared"] });
       toast({
         title: "Schedule regenerated",
         description: "Pairings and sit-outs were rebuilt. Registrations were not changed.",
@@ -199,6 +219,22 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
     mutationFn: async (data: { details: typeof formData; players: EditablePlayer[] }) => {
       if (!tournament) return;
 
+      // Only send what changed: unchanged values are no-ops, and detail-only
+      // edits stay allowed after the tournament is completed.
+      const details: Record<string, unknown> = {};
+      const text = (value: string | null | undefined) => value ?? "";
+      if (data.details.name !== tournament.name) details.name = data.details.name;
+      if (data.details.date !== text(tournament.date)) details.date = data.details.date || null;
+      if (data.details.time !== text(tournament.time)) details.time = data.details.time || null;
+      if (data.details.location !== text(tournament.location)) details.location = data.details.location || null;
+      if (String(data.details.price) !== text(tournament.price)) {
+        details.price = data.details.price === "" ? null : String(data.details.price);
+      }
+      if (data.details.currency !== (tournament.currency || "EUR")) details.currency = data.details.currency;
+      if (data.details.pointsPerMatch !== tournament.pointsPerMatch) {
+        details.pointsPerMatch = data.details.pointsPerMatch;
+      }
+
       if (isRegistrationMode) {
         // Sync participant changes through the participant API
         const original = tournament.registeredParticipants || [];
@@ -234,35 +270,26 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
           );
         }
 
-        const response = await apiRequest("PUT", `/api/tournaments/${tournament.id}`, data.details);
+        if (Object.keys(details).length === 0) return tournament;
+        const response = await apiRequest("PUT", `/api/tournaments/${tournament.id}`, details);
         return response.json();
       }
 
-      // Fixed mode: players live directly on the tournament
+      // Fixed mode: players live on the tournament. The server renames players
+      // in place, or regenerates the schedule when the line-up or points change
+      // (only allowed before any score is saved).
       const playerNames = data.players.map(p => p.name);
-      const playersChanged =
-        JSON.stringify(playerNames) !== JSON.stringify(tournament.players);
-      const pointsChanged = data.details.pointsPerMatch !== tournament.pointsPerMatch;
-
-      const payload: Record<string, unknown> = { ...data.details, players: playerNames };
-
-      if (playersChanged || pointsChanged) {
-        // Schedule references player names, so it must be regenerated
-        payload.playersCount = playerNames.length;
-        payload.schedule = generateAmericanFormat({
-          players: playerNames,
-          courts: tournament.courtsCount,
-          pointsPerMatch: data.details.pointsPerMatch,
-        });
-        payload.finalScores = [];
-        payload.results = null;
+      if (JSON.stringify(playerNames) !== JSON.stringify(tournament.players ?? [])) {
+        details.players = playerNames;
       }
 
-      const response = await apiRequest("PUT", `/api/tournaments/${tournament.id}`, payload);
+      if (Object.keys(details).length === 0) return tournament;
+      const response = await apiRequest("PUT", `/api/tournaments/${tournament.id}`, details);
       return response.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/shared"] });
       toast({
         title: "Tournament updated",
         description: "Tournament details have been successfully updated.",
@@ -362,18 +389,36 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
     ? tournament.maxParticipants || tournament.playersCount
     : TOURNAMENT_CONFIG.MAX_PLAYERS;
   const minPlayers = isRegistrationMode ? 0 : TOURNAMENT_CONFIG.MIN_PLAYERS;
-  const canAddPlayer = players.length < maxPlayers;
-  const canRemovePlayer = players.length > minPlayers;
+  // Fixed-mode line-up and points are structural: they rebuild the schedule,
+  // so they are locked once a score is saved or the tournament is not active.
+  // Renames stay possible while the tournament is active.
+  const lineupLock: string | null = isRegistrationMode
+    ? null
+    : !isActive
+      ? tournament.status === "completed"
+        ? "Reopen the tournament for corrections to change players or points."
+        : "Players and points can only be changed while the tournament is active."
+      : hasRecordedScores
+        ? "Scores are recorded, so players can't be added or removed and points can't change. You can still fix a name. Reset all scores to change the line-up."
+        : null;
+  const namesLocked = !isRegistrationMode && !isActive;
+  const pointsLocked = lineupLock !== null || (isRegistrationMode && !isActive);
+  const canAddPlayer = players.length < maxPlayers && lineupLock === null;
+  const canRemovePlayer = players.length > minPlayers && lineupLock === null;
 
   const originalPlayers = playersFromTournament(tournament);
   const playersChanged =
     JSON.stringify(players) !== JSON.stringify(originalPlayers);
+  const lineupChanged = players.length !== originalPlayers.length;
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="w-[calc(100vw-1rem)] max-w-4xl max-h-[92vh] overflow-y-auto p-4 sm:p-6">
         <DialogHeader>
           <DialogTitle>Manage Tournament</DialogTitle>
+          <DialogDescription>
+            Share the tournament, manage its status and edit its details and players.
+          </DialogDescription>
         </DialogHeader>
 
         <section className="rounded-lg border bg-muted/30 p-3 sm:p-4">
@@ -392,7 +437,7 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                 Download PDF
               </Button>
             )}
-            {hasSchedule && !isRegistrationMode && (
+            {hasSchedule && !isRegistrationMode && isActive && (
               <AlertDialog>
                 <AlertDialogTrigger asChild>
                   <Button
@@ -425,7 +470,7 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                 </AlertDialogContent>
               </AlertDialog>
             )}
-            {hasSchedule && hasRecordedScores && (
+            {hasSchedule && hasRecordedScores && isActive && (
               <AlertDialog>
                 <AlertDialogTrigger asChild>
                   <Button
@@ -446,8 +491,8 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                   <AlertDialogHeader>
                     <AlertDialogTitle>Reset all scores?</AlertDialogTitle>
                     <AlertDialogDescription>
-                      Every saved match result ({tournament.finalScores?.length ?? 0} game
-                      {tournament.finalScores?.length === 1 ? "" : "s"}) will be removed and the
+                      Every saved match result ({scoredGames} game
+                      {scoredGames === 1 ? "" : "s"}) will be removed and the
                       leaderboard starts from zero. Pairings, sit-outs and registrations stay as
                       they are. To fix a single game, use the reset button next to that match on
                       the schedule page instead.
@@ -477,7 +522,42 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                 Mark complete
               </Button>
             )}
-            {tournament.leaderboardId && (
+            {tournament.status === "completed" && (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={reopenMutation.isPending}
+                    data-testid="button-reopen-tournament"
+                  >
+                    {reopenMutation.isPending ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <RotateCcw className="mr-2 h-4 w-4" />
+                    )}
+                    Reopen for corrections
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Reopen {tournament.name} for corrections?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      The tournament goes back to active so scores can be changed. The final
+                      results are withdrawn and the leaderboard link shows them as not available
+                      until you mark the tournament complete again. Saved scores are kept.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Keep completed</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => reopenMutation.mutate()}>
+                      Reopen tournament
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            )}
+            {tournament.leaderboardId && (tournament.status === "completed" || tournament.status === "archived") && (
               <Button
                 type="button"
                 variant="outline"
@@ -569,6 +649,7 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
             <div className="space-y-2">
               <Label htmlFor="points-per-match">Total points per match</Label>
               <Select
+                disabled={pointsLocked}
                 value={String(formData.pointsPerMatch)}
                 onValueChange={(value) => setFormData(prev => ({
                   ...prev,
@@ -586,6 +667,15 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                   ))}
                 </SelectContent>
               </Select>
+              {pointsLocked && (
+                <p className="text-xs text-muted-foreground" data-testid="points-locked-hint">
+                  {isActive && hasRecordedScores
+                    ? "Points can't change once scores are recorded."
+                    : tournament.status === "completed"
+                      ? "Reopen the tournament for corrections to change points."
+                      : "Points can only be changed while the tournament is active."}
+                </p>
+              )}
             </div>
           </div>
 
@@ -633,11 +723,19 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                 size="sm"
                 onClick={handleAddPlayer}
                 disabled={!canAddPlayer}
+                title={lineupLock ?? undefined}
+                data-testid="button-add-player"
               >
                 <UserPlus className="w-4 h-4 mr-1" />
                 Add Player
               </Button>
             </div>
+            {lineupLock && (
+              <p className="flex items-start gap-1.5 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground" data-testid="lineup-locked-hint">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                {lineupLock}
+              </p>
+            )}
             {players.length === 0 ? (
               <p className="text-sm text-muted-foreground py-2">
                 No players yet. Use "Add Player" to add them manually
@@ -652,6 +750,7 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                       value={player.name}
                       onChange={(e) => handlePlayerChange(index, e.target.value)}
                       placeholder={`Player ${index + 1} name`}
+                      disabled={namesLocked}
                       required
                     />
                     <Button
@@ -662,10 +761,13 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
                       onClick={() => handleRemovePlayer(index)}
                       disabled={!canRemovePlayer}
                       title={
-                        canRemovePlayer
-                          ? "Remove player"
-                          : `Minimum ${minPlayers} players required`
+                        lineupLock
+                          ? lineupLock
+                          : canRemovePlayer
+                            ? "Remove player"
+                            : `Minimum ${minPlayers} players required`
                       }
+                      aria-label={`Remove ${player.name || `player ${index + 1}`}`}
                     >
                       <Trash2 className="w-4 h-4" />
                     </Button>
@@ -675,8 +777,9 @@ export function EditTournamentModal({ tournament, isOpen, onClose, onDuplicated 
             )}
             {!isRegistrationMode && playersChanged && (
               <p className="text-xs text-amber-600">
-                Changing players will regenerate the match schedule. Any scores
-                already recorded may no longer match the new schedule.
+                {lineupChanged || formData.pointsPerMatch !== tournament.pointsPerMatch
+                  ? "Saving will regenerate the match schedule for the new line-up."
+                  : "Renamed players keep their place and scores in the schedule."}
               </p>
             )}
           </div>

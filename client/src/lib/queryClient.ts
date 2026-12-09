@@ -15,11 +15,62 @@ export async function buildHeaders(hasBody = false): Promise<Record<string, stri
   return headers;
 }
 
-async function throwIfResNotOk(res: Response) {
-  if (!res.ok) {
-    const text = (await res.text()) || res.statusText;
-    throw new Error(`${res.status}: ${text}`);
+/**
+ * A failed API response. `message` is the server's human-readable reason
+ * (`{ error }` or `{ message }`), so it can go straight into a toast; the
+ * status and parsed body are kept for callers that need to branch on them.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, body: unknown, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
   }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  // Checked by shape, not instanceof, so it holds across duplicated module
+  // instances (e.g. after a Vite hot update).
+  return (
+    error instanceof Error &&
+    error.name === "ApiError" &&
+    typeof (error as Partial<ApiError>).status === "number"
+  );
+}
+
+function messageFromBody(body: unknown): string | null {
+  if (typeof body === "string") {
+    const trimmed = body.trim();
+    // An HTML error page is not a useful message.
+    return trimmed && !trimmed.startsWith("<") ? trimmed : null;
+  }
+  if (body && typeof body === "object") {
+    const record = body as Record<string, unknown>;
+    for (const key of ["error", "message"] as const) {
+      if (typeof record[key] === "string" && record[key]) return record[key] as string;
+    }
+  }
+  return null;
+}
+
+async function throwIfResNotOk(res: Response) {
+  if (res.ok) return;
+  const text = await res.text();
+  let body: unknown = text;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
+  }
+  const message =
+    messageFromBody(body) ?? (res.statusText || `Request failed (${res.status})`);
+  throw new ApiError(res.status, body, message);
 }
 
 export async function apiRequest(

@@ -8,6 +8,7 @@ import { generateAmericanFormat } from "@/lib/american-format";
 import { generateTournamentPDF } from "@/lib/pdf-generator";
 import { PDFPreviewModal } from "./pdf-preview-modal";
 import { apiRequest } from "@/lib/queryClient";
+import { isUnauthorizedError } from "@/lib/authUtils";
 import { getPublicAppUrl } from "@/lib/public-url";
 import { useToast } from "@/hooks/use-toast";
 import type { TournamentSetup, Round, InsertTournament } from "@shared/schema";
@@ -53,7 +54,7 @@ export function ScheduleDisplay({ tournamentSetup, players, onBack, onReset }: S
     },
     onError: (error: any) => {
       console.error('Tournament save error:', error);
-      if (error.message?.includes('401') || error.message?.includes('Unauthorized')) {
+      if (isUnauthorizedError(error)) {
         toast({
           title: "Authentication Error",
           description: "Please log in again to save the tournament.",

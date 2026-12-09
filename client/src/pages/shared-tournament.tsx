@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Calendar, MapPin, Users, Target, Clock, Ban, Download, Eye, Trophy, ChevronLeft } from "lucide-react";
+import { Calendar, MapPin, Users, Target, Clock, Ban, Download, Eye, Trophy, ChevronLeft, CheckCircle2, Archive } from "lucide-react";
 import { generateTournamentPDF } from "@/lib/pdf-generator";
 import { PDFPreviewModal } from "@/components/pdf-preview-modal";
 import { ScoreSlider } from "@/components/score-slider";
@@ -15,7 +15,8 @@ import { useCompleteTournament } from "@/hooks/use-complete-tournament";
 import { Footer } from "@/components/footer";
 import type { Round, Tournament } from "@shared/schema";
 import { getSchedulePlayers, getSittingOutPlayers } from "@shared/schedule-utils";
-import { isBeforeToday, parseCalendarDate } from "@shared/tournament-lifecycle";
+import { isBeforeToday, parseCalendarDate, scoreProgress } from "@shared/tournament-lifecycle";
+import { calculateFinalResults, type CompletableTournament } from "@shared/final-results";
 import { useState, useEffect } from "react";
 import { useAuth as useClerkAuth } from "@/lib/auth";
 import { useAuth } from "@/hooks/useAuth";
@@ -103,6 +104,8 @@ export default function SharedTournament() {
 
   const getTournamentStatus = (tournament: Tournament) => {
     if (tournament.status === 'cancelled') return 'cancelled';
+    if (tournament.status === 'archived') return 'archived';
+    if (tournament.status === 'completed') return 'completed';
     if (isBeforeToday(tournament.date)) return 'past';
     return 'active';
   };
@@ -112,48 +115,23 @@ export default function SharedTournament() {
   // Full roster; older records may lack `players`, so derive it from the schedule.
   const roster: string[] = tournament.players?.length ? tournament.players : getSchedulePlayers(schedule);
 
-  const totalGames = schedule.length > 0 ? schedule.reduce((sum, round) => sum + round.matches.length, 0) : 0;
+  // Saved scores as the server stores them, kept in step with local slider saves.
+  const savedScores = Object.entries(gameScores).map(([gameNumber, score]) => ({
+    gameNumber: Number(gameNumber),
+    team1Score: score.team1Score,
+    team2Score: score.team2Score,
+  }));
+  const { scored: scoredGames, total: totalGames } = scoreProgress({ schedule, finalScores: savedScores });
   const gamesPerPlayer = tournament.playersCount > 0 ? Math.floor(totalGames * 4 / tournament.playersCount) : 0;
   const avgGameMinutes = 13; // Average game length
 
-  // Calculate player scores for leaderboard
-  const calculatePlayerScores = () => {
-    const playerScores: Record<string, { totalPoints: number; gamesPlayed: number }> = {};
-    
-    // Initialize all players
-    roster.forEach((player: string) => {
-      playerScores[player] = { totalPoints: 0, gamesPlayed: 0 };
-    });
-
-    const addPoints = (player: string, points: number) => {
-      const entry = playerScores[player] ?? (playerScores[player] = { totalPoints: 0, gamesPlayed: 0 });
-      entry.totalPoints += points;
-      entry.gamesPlayed += 1;
-    };
-
-    // Calculate scores from games
-    schedule.forEach(round => {
-      round.matches.forEach(match => {
-        const score = gameScores[match.gameNumber];
-        if (score) {
-          match.team1.forEach(player => addPoints(player, score.team1Score));
-          match.team2.forEach(player => addPoints(player, score.team2Score));
-        }
-      });
-    });
-
-    return Object.entries(playerScores).map(([player, data]) => ({
-      player,
-      totalPoints: data.totalPoints,
-      gamesPlayed: data.gamesPlayed,
-      averageScore: data.gamesPlayed > 0 ? data.totalPoints / data.gamesPlayed : 0
-    }));
-  };
-
-  // Check if current user can edit scores (is organizer or admin)
-  const canEditScores = () => {
-    return !!user && !!tournament?.canEdit;
-  };
+  // Organizers and admins manage the tournament; scores change only while it is active.
+  const canManage = !!user && !!tournament.canEdit;
+  const isScoringOpen = tournament.status === 'active';
+  const canEditScores = () => canManage && isScoringOpen;
+  const isFinished = tournament.status === 'completed' || tournament.status === 'archived';
+  const leaderboardHref =
+    isFinished && tournament.leaderboardId ? `/leaderboard/${tournament.leaderboardId}` : null;
 
   const handleScoreChange = (gameNumber: number, team1Score: number, team2Score: number) => {
     if (!canEditScores()) return; // Prevent score changes for non-organizers
@@ -170,9 +148,8 @@ export default function SharedTournament() {
     });
   };
 
-  const scoredGames = Object.keys(gameScores).length;
-  const allGamesHaveScores = () => scoredGames === totalGames;
-  // Organizers and admins can check standings at any point, not only at the end
+  const allGamesHaveScores = () => totalGames > 0 && scoredGames === totalGames;
+  // Organizers and admins can check standings at any point while the tournament is running
   const canViewLeaderboard = canEditScores() && schedule.length > 0;
 
   const downloadSchedulePDF = () => {
@@ -220,6 +197,10 @@ export default function SharedTournament() {
           <div className="flex items-center justify-center gap-3 mb-4">
             <h1 className="text-3xl font-bold tracking-tight text-gray-900">{tournament.name}</h1>
             {status === 'cancelled' && <Badge variant="destructive">Cancelled</Badge>}
+            {status === 'completed' && (
+              <Badge className="bg-green-600 text-white hover:bg-green-600" data-testid="badge-completed">Completed</Badge>
+            )}
+            {status === 'archived' && <Badge variant="secondary" data-testid="badge-archived">Archived</Badge>}
             {status === 'past' && <Badge variant="secondary">Past</Badge>}
             {status === 'active' && <Badge variant="default">Active</Badge>}
           </div>
@@ -344,8 +325,39 @@ export default function SharedTournament() {
           </div>
         )}
 
+        {/* Finished tournaments: scores are final, results live on the leaderboard page */}
+        {isFinished && !isRegistrationMode && (
+          <div className="mb-6 rounded-lg border border-green-200 bg-green-50 p-4 text-center" data-testid="completed-banner">
+            <p className="text-sm text-green-900">
+              {status === 'archived' ? (
+                <Archive className="mr-2 inline h-4 w-4" />
+              ) : (
+                <CheckCircle2 className="mr-2 inline h-4 w-4" />
+              )}
+              {status === 'archived'
+                ? "This tournament is archived. Scores are final."
+                : "This tournament is complete. Scores are final."}
+              {canManage && status === 'completed' && " To correct a score, reopen it from Manage on your dashboard."}
+            </p>
+            {leaderboardHref && (
+              <Button asChild className="mt-3 w-full bg-green-600 text-white hover:bg-green-700 sm:w-auto">
+                <Link href={leaderboardHref} data-testid="link-final-leaderboard">
+                  <Trophy className="mr-2 h-4 w-4" />
+                  View final leaderboard
+                </Link>
+              </Button>
+            )}
+          </div>
+        )}
+
+        {canManage && status === 'cancelled' && (
+          <p className="mb-6 text-center text-sm text-gray-600">
+            Scores can't be changed while the tournament is cancelled.
+          </p>
+        )}
+
         {/* Access Info Banner */}
-        {!canEditScores() && (
+        {!canManage && !isFinished && (
           <div className="text-center mb-6">
             <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
               <p className="text-blue-800 text-sm">
@@ -553,7 +565,11 @@ export default function SharedTournament() {
       <FinalsLeaderboard
         isOpen={showLeaderboard}
         onClose={() => setShowLeaderboard(false)}
-        playerScores={calculatePlayerScores()}
+        standings={calculateFinalResults({
+          // Match has no index signature; the shapes are compatible at runtime.
+          schedule: schedule as unknown as CompletableTournament["schedule"],
+          finalScores: savedScores,
+        })}
         tournamentName={tournament.name}
         gamesScored={scoredGames}
         totalGames={totalGames}

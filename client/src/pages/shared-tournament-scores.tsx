@@ -10,7 +10,8 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Trophy, Calendar, MapPin, Users, Clock, ArrowLeft } from "lucide-react";
 import { FinalsLeaderboard } from "@/components/finals-leaderboard";
-import { type Tournament, type Match, type Round, type PlayerStats } from "@shared/schema";
+import { type Tournament, type Match, type Round } from "@shared/schema";
+import { calculateFinalResults, type CompletableTournament } from "@shared/final-results";
 
 export default function SharedTournamentScores() {
   const params = useParams();
@@ -72,81 +73,6 @@ export default function SharedTournamentScores() {
     return <Badge variant="outline">{score.team1Score} - {score.team2Score}</Badge>;
   };
 
-  const calculatePlayerStats = (): PlayerStats[] => {
-    if (!tournament?.schedule || !tournament?.finalScores) return [];
-    
-    const playerStats: { [key: string]: PlayerStats } = {};
-    const rounds = tournament.schedule as Round[];
-    const finalScores = tournament.finalScores as any[];
-    
-    // Initialize player stats
-    const allPlayers = Array.from(new Set(
-      rounds.flatMap(round => 
-        round.matches.flatMap(match => [...match.team1, ...match.team2])
-      )
-    ));
-    
-    allPlayers.forEach(player => {
-      playerStats[player] = {
-        player,
-        matchesPlayed: 0,
-        matchesWon: 0,
-        setsWon: 0,
-        setsLost: 0,
-        pointsFor: 0,
-        pointsAgainst: 0,
-        winPercentage: 0,
-        totalPoints: 0
-      };
-    });
-    
-    // Process each match with scores
-    rounds.forEach(round => {
-      round.matches.forEach(match => {
-        const scoreEntry = finalScores.find(s => s.gameNumber === match.gameNumber);
-        if (scoreEntry) {
-          const { team1Score, team2Score } = scoreEntry;
-          
-          // Update stats for team1 players
-          match.team1.forEach(player => {
-            playerStats[player].matchesPlayed++;
-            playerStats[player].pointsFor += team1Score;
-            playerStats[player].pointsAgainst += team2Score;
-            
-            if (team1Score > team2Score) {
-              playerStats[player].matchesWon++;
-              playerStats[player].setsWon++;
-            } else {
-              playerStats[player].setsLost++;
-            }
-          });
-          
-          // Update stats for team2 players
-          match.team2.forEach(player => {
-            playerStats[player].matchesPlayed++;
-            playerStats[player].pointsFor += team2Score;
-            playerStats[player].pointsAgainst += team1Score;
-            
-            if (team2Score > team1Score) {
-              playerStats[player].matchesWon++;
-              playerStats[player].setsWon++;
-            } else {
-              playerStats[player].setsLost++;
-            }
-          });
-        }
-      });
-    });
-    
-    // Calculate win percentage and total points
-    Object.values(playerStats).forEach(stats => {
-      stats.winPercentage = stats.matchesPlayed > 0 ? (stats.matchesWon / stats.matchesPlayed) * 100 : 0;
-      stats.totalPoints = stats.pointsFor;
-    });
-    
-    return Object.values(playerStats).sort((a, b) => b.totalPoints - a.totalPoints);
-  };
-
   if (isLoading || !authLoaded) {
     return (
       <div className="container mx-auto p-4">
@@ -189,8 +115,8 @@ export default function SharedTournamentScores() {
     );
   }
 
-  const playerStats = calculatePlayerStats();
-  const rounds = tournament.schedule as Round[];
+  const standings = calculateFinalResults(tournament as CompletableTournament);
+  const rounds = (tournament.schedule ?? []) as Round[];
 
   return (
     <div className="container mx-auto p-4 space-y-4">
@@ -293,12 +219,7 @@ export default function SharedTournamentScores() {
       <FinalsLeaderboard
         isOpen={leaderboardOpen}
         onClose={() => setLeaderboardOpen(false)}
-        playerScores={playerStats.map(stat => ({
-          player: stat.player,
-          totalPoints: stat.totalPoints,
-          gamesPlayed: stat.matchesPlayed,
-          averageScore: stat.matchesPlayed > 0 ? stat.totalPoints / stat.matchesPlayed : 0
-        }))}
+        standings={standings}
         tournamentName={tournament.name}
         gamesScored={rounds.reduce(
           (count, round) => count + round.matches.filter(match =>
