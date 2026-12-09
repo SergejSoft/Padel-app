@@ -55,7 +55,7 @@ describe("POST /api/tournaments/:id/complete", () => {
     storage.getUser.mockResolvedValue({ id: ORGANIZER, role: "organizer" });
     storage.getTournamentManagerIds.mockResolvedValue([ORGANIZER]);
     storage.getTournament.mockResolvedValue(storedTournament);
-    storage.completeTournament.mockImplementation(async (_id: number, results: unknown[]) => ({
+    storage.completeTournament.mockImplementation(async (_id: number, results: unknown[], _snapshot?: unknown[]) => ({
       ...storedTournament,
       status: "completed",
       results,
@@ -77,8 +77,10 @@ describe("POST /api/tournaments/:id/complete", () => {
     expect(response.status).toBe(200);
     expect(body).toMatchObject({ status: "completed", leaderboardId: "leaderboard-108" });
     expect(storage.completeTournament).toHaveBeenCalledTimes(1);
-    const [id, results] = storage.completeTournament.mock.calls[0];
+    const [id, results, snapshot] = storage.completeTournament.mock.calls[0];
     expect(id).toBe(108);
+    // Results are only written if the scores they came from are still the saved ones
+    expect(snapshot).toEqual(hannoverBerlinScores);
     expect(results[0]).toMatchObject({ player: "Gartenflus", totalPoints: 38, matchesPlayed: 4 });
     expect(results).toHaveLength(7);
   });
@@ -91,6 +93,49 @@ describe("POST /api/tournaments/:id/complete", () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: "Only 6 of 7 games have a saved score." });
     expect(storage.completeTournament).not.toHaveBeenCalled();
+  });
+
+  it("refuses a second completion with 409", async () => {
+    storage.getTournament.mockResolvedValue({ ...storedTournament, status: "completed", results: [] });
+
+    const response = await complete();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "This tournament is already completed" });
+    expect(storage.completeTournament).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancelled", "archived"])("refuses to complete a %s tournament with 409", async (status) => {
+    storage.getTournament.mockResolvedValue({ ...storedTournament, status });
+
+    const response = await complete();
+
+    expect(response.status).toBe(409);
+    expect(storage.completeTournament).not.toHaveBeenCalled();
+  });
+
+  it("answers 409 when the scores changed between reading and writing the results", async () => {
+    storage.completeTournament.mockResolvedValue(undefined);
+
+    const response = await complete();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "Scores changed, try again" });
+  });
+
+  it("does not leak organiser or score-author details", async () => {
+    storage.completeTournament.mockResolvedValue({
+      ...storedTournament,
+      status: "completed",
+      coOrganizerEmail: "co@example.com",
+      finalScores: hannoverBerlinScores.map((score) => ({ ...score, updatedBy: ORGANIZER })),
+    });
+
+    const body = await (await complete()).json();
+
+    expect(body).not.toHaveProperty("organizerId");
+    expect(body).not.toHaveProperty("coOrganizerEmail");
+    expect(body.finalScores.every((score: any) => !("updatedBy" in score))).toBe(true);
   });
 
   it("rejects users who do not manage the tournament", async () => {

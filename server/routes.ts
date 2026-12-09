@@ -1,6 +1,5 @@
 import type { Express } from "express";
 import { storage } from "./storage.js";
-import { insertTournamentSchema } from "../shared/schema.js";
 import { setupAuth, getUserId, isAuthenticated, isAdmin, isOrganizer, isOwnerOrAdmin } from "./clerkAuth.js";
 import { clerkClient } from "@clerk/express";
 import { z } from "zod";
@@ -8,6 +7,12 @@ import { rateLimit } from "express-rate-limit";
 import { isRegisteredParticipant } from "./participant-query.js";
 import { TOURNAMENT_CONFIG } from "../shared/tournament-config.js";
 import { calculateFinalResults, completionBlocker, scheduleWithScores } from "../shared/final-results.js";
+import {
+  normalizePlayerName,
+  parseCreateTournament,
+  parseScoreInput,
+  planTournamentEdit,
+} from "../shared/tournament-input.js";
 import { getLocalUserProfile, isLocalAuthEnabled } from "./localAuth.js";
 
 const registrationRateLimit = rateLimit({
@@ -43,6 +48,43 @@ function toPublicTournament(tournament: any) {
     ),
     finalScores: (finalScores ?? []).map(({ updatedBy: _updatedBy, ...score }: any) => score),
   };
+}
+
+/** What a tournament manager gets back from a write: no emails, organiser ids or score authors. */
+function toManagerTournament(tournament: any) {
+  return { ...toPublicTournament(tournament), canEdit: true };
+}
+
+/** First zod issue as a readable message, instead of the raw issue list. */
+function zodMessage(error: any, fallback: string): string {
+  return error?.issues?.[0]?.message ?? fallback;
+}
+
+function scheduledGameNumbers(schedule: unknown): Set<number> {
+  const numbers = new Set<number>();
+  if (!Array.isArray(schedule)) return numbers;
+  for (const round of schedule) {
+    for (const match of (round as any)?.matches ?? []) {
+      if (Number.isInteger(match?.gameNumber)) numbers.add(match.gameNumber);
+    }
+  }
+  return numbers;
+}
+
+function scoresLockedMessage(status: string): string {
+  return status === "completed"
+    ? "Reopen the tournament to change scores"
+    : `Scores can only be changed while the tournament is active (it is ${status})`;
+}
+
+/**
+ * After a guarded score write touched no row: the tournament is gone (404)
+ * or no longer accepts scores (409).
+ */
+async function respondToRejectedScoreWrite(res: any, id: number) {
+  const current = await storage.getTournament(id);
+  if (!current) return res.status(404).json({ error: "Tournament not found" });
+  return res.status(409).json({ error: scoresLockedMessage(current.status) });
 }
 
 async function getOrCreateUser(userId: string) {
@@ -147,6 +189,16 @@ export async function registerRoutes(app: Express): Promise<void> {
   // Setup authentication middleware
   await setupAuth(app);
 
+  // Reject non-numeric ids before they reach auth checks or the database.
+  for (const param of ["id", "gameNumber"]) {
+    app.param(param, (_req, res, next, value) => {
+      if (!/^\d+$/.test(String(value)) || Number(value) < 1 || Number(value) > 2147483647) {
+        return res.status(400).json({ error: `Invalid ${param}` });
+      }
+      next();
+    });
+  }
+
   // Auth routes
   app.get('/api/auth/user', isAuthenticated, async (req: any, res) => {
     try {
@@ -219,14 +271,14 @@ export async function registerRoutes(app: Express): Promise<void> {
   app.post("/api/tournaments", isAuthenticated, isOrganizer, async (req: any, res) => {
     try {
       const userId = getUserId(req)!;
-      const validatedData = insertTournamentSchema.parse({
-        ...req.body,
-        organizerId: userId,
-      });
-      const tournament = await storage.createTournament(validatedData);
-      res.json(tournament);
+      const parsed = parseCreateTournament(req.body);
+      if (!parsed.ok) return res.status(parsed.status).json({ error: parsed.error });
+      // The organiser is always the caller, whatever the body says.
+      const tournament = await storage.createTournament({ ...parsed.value, organizerId: userId });
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      console.error("Error creating tournament:", error);
+      res.status(500).json({ error: "Failed to create tournament" });
     }
   });
 
@@ -287,16 +339,36 @@ export async function registerRoutes(app: Express): Promise<void> {
   }), async (req: any, res) => {
     try {
       const id = parseInt(req.params.id);
-      const validatedData = insertTournamentSchema.partial().parse(req.body);
-      const tournament = await storage.updateTournament(id, validatedData);
-      
-      if (!tournament) {
+      const existing = await storage.getTournament(id);
+      if (!existing) {
         return res.status(404).json({ error: "Tournament not found" });
       }
-      
-      res.json(tournament);
+
+      const plan = planTournamentEdit(existing, req.body);
+      if (!plan.ok) return res.status(plan.status).json({ error: plan.error });
+
+      // Edits that rewrite players, the schedule or scores were validated
+      // against the row as read; only apply them if it has not moved on.
+      const touchesPlay = ["players", "schedule", "finalScores", "results", "playersCount", "courtsCount", "pointsPerMatch"]
+        .some((key) => key in plan.value);
+      const guard = touchesPlay
+        ? {
+            status: existing.status,
+            ...("finalScores" in plan.value ? { finalScores: existing.finalScores ?? [] } : {}),
+          }
+        : undefined;
+
+      const tournament = await storage.updateTournament(id, plan.value, guard);
+      if (!tournament) {
+        const current = await storage.getTournament(id);
+        if (!current) return res.status(404).json({ error: "Tournament not found" });
+        return res.status(409).json({ error: "The tournament changed while you were editing. Reload and try again." });
+      }
+
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      console.error("Error updating tournament:", error);
+      res.status(500).json({ error: "Failed to update tournament" });
     }
   });
 
@@ -313,10 +385,10 @@ export async function registerRoutes(app: Express): Promise<void> {
         return res.status(404).json({ error: "Tournament not found" });
       }
 
-      res.json(tournament);
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
       if (error.name === 'ZodError') {
-        return res.status(400).json({ error: error.issues?.[0]?.message ?? "Invalid tournament" });
+        return res.status(400).json({ error: zodMessage(error, "Invalid tournament") });
       }
       res.status(400).json({ error: error.message });
     }
@@ -328,18 +400,19 @@ export async function registerRoutes(app: Express): Promise<void> {
   }), async (req: any, res) => {
     try {
       const id = parseInt(req.params.id);
-      const { status } = req.body;
-      
-      if (!['active', 'cancelled'].includes(status)) {
+      const status = req.body?.status;
+
+      if (status !== "active" && status !== "cancelled") {
         return res.status(400).json({ error: "Invalid status. Must be 'active' or 'cancelled'" });
       }
-      
-      const tournament = await storage.updateTournamentStatus(id, status);
-      if (!tournament) {
-        return res.status(404).json({ error: "Tournament not found" });
-      }
-      
-      res.json(tournament);
+
+      // cancelled: only from active. active: reactivates a cancelled one,
+      // reopens a completed one (results withdrawn, leaderboard link kept),
+      // or restores an archived one.
+      const result = await storage.changeTournamentStatus(id, status);
+      if (!result.ok) return res.status(result.status).json({ error: result.error });
+
+      res.json(toManagerTournament(result.tournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -371,7 +444,7 @@ export async function registerRoutes(app: Express): Promise<void> {
         return res.status(404).json({ error: "Tournament not found" });
       }
       
-      res.json(tournament);
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -383,7 +456,7 @@ export async function registerRoutes(app: Express): Promise<void> {
     try {
       const tournament = await storage.archiveTournament(parseInt(req.params.id));
       if (!tournament) return res.status(404).json({ error: "Tournament not found" });
-      res.json(tournament);
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -448,35 +521,22 @@ export async function registerRoutes(app: Express): Promise<void> {
   }), async (req: any, res) => {
     try {
       const id = parseInt(req.params.id);
-      const { gameNumber, team1Score, team2Score } = req.body;
       const tournament = await storage.getTournament(id);
 
       if (!tournament) {
         return res.status(404).json({ error: "Tournament not found" });
       }
-      
-      // Validate input
-      if (!gameNumber || team1Score === undefined || team2Score === undefined) {
-        return res.status(400).json({ error: "Missing required fields" });
-      }
-      
-      const pointsPerMatch = tournament.pointsPerMatch;
-      if (team1Score + team2Score !== pointsPerMatch) {
-        return res.status(400).json({ error: `Total score must equal ${pointsPerMatch} points` });
-      }
-      
-      if (team1Score < 0 || team2Score < 0 || team1Score > pointsPerMatch || team2Score > pointsPerMatch) {
-        return res.status(400).json({ error: `Individual scores must be between 0 and ${pointsPerMatch}` });
-      }
 
+      const parsed = parseScoreInput(req.body, tournament);
+      if (!parsed.ok) return res.status(parsed.status).json({ error: parsed.error });
+      const { gameNumber, team1Score, team2Score } = parsed.value;
+
+      // Single guarded UPDATE: atomic, and refused unless the tournament is still active.
       const userId = getUserId(req)!;
       const updatedTournament = await storage.updateTournamentScores(id, gameNumber, team1Score, team2Score, userId);
-      
-      if (!updatedTournament) {
-        return res.status(404).json({ error: "Tournament not found" });
-      }
-      
-      res.json(updatedTournament);
+      if (!updatedTournament) return respondToRejectedScoreWrite(res, id);
+
+      res.json(toManagerTournament(updatedTournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -494,12 +554,19 @@ export async function registerRoutes(app: Express): Promise<void> {
         return res.status(400).json({ error: "Invalid game number" });
       }
 
-      const updatedTournament = await storage.clearTournamentScore(id, gameNumber);
-      if (!updatedTournament) {
-        return res.status(404).json({ error: "Tournament not found" });
+      const tournament = await storage.getTournament(id);
+      if (!tournament) return res.status(404).json({ error: "Tournament not found" });
+      if (tournament.status !== "active") {
+        return res.status(409).json({ error: scoresLockedMessage(tournament.status) });
+      }
+      if (!scheduledGameNumbers(tournament.schedule).has(gameNumber)) {
+        return res.status(400).json({ error: `Game ${gameNumber} is not in this tournament's schedule` });
       }
 
-      res.json(updatedTournament);
+      const updatedTournament = await storage.clearTournamentScore(id, gameNumber);
+      if (!updatedTournament) return respondToRejectedScoreWrite(res, id);
+
+      res.json(toManagerTournament(updatedTournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -513,11 +580,9 @@ export async function registerRoutes(app: Express): Promise<void> {
     try {
       const id = parseInt(req.params.id);
       const updatedTournament = await storage.clearAllTournamentScores(id);
-      if (!updatedTournament) {
-        return res.status(404).json({ error: "Tournament not found" });
-      }
+      if (!updatedTournament) return respondToRejectedScoreWrite(res, id);
 
-      res.json(updatedTournament);
+      res.json(toManagerTournament(updatedTournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -536,17 +601,33 @@ export async function registerRoutes(app: Express): Promise<void> {
         return res.status(404).json({ error: "Tournament not found" });
       }
 
+      if (tournament.status !== "active") {
+        return res.status(409).json({
+          error: tournament.status === "completed"
+            ? "This tournament is already completed"
+            : `Only an active tournament can be completed (it is ${tournament.status})`,
+        });
+      }
+
       const blocker = completionBlocker(tournament);
       if (blocker) {
         return res.status(400).json({ error: blocker });
       }
 
-      const updatedTournament = await storage.completeTournament(id, calculateFinalResults(tournament));
+      // The results are only written if the saved scores are still exactly
+      // the ones they were computed from, and the tournament is still active.
+      const updatedTournament = await storage.completeTournament(
+        id,
+        calculateFinalResults(tournament),
+        tournament.finalScores ?? [],
+      );
       if (!updatedTournament) {
-        return res.status(404).json({ error: "Tournament not found" });
+        const current = await storage.getTournament(id);
+        if (!current) return res.status(404).json({ error: "Tournament not found" });
+        return res.status(409).json({ error: "Scores changed, try again" });
       }
 
-      res.json(toPublicTournament(updatedTournament));
+      res.json(toManagerTournament(updatedTournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -593,7 +674,8 @@ export async function registerRoutes(app: Express): Promise<void> {
       const access = await getTournamentAccess(req, tournament);
       if (!access.canView) return denyTournamentAccess(res, access, tournament);
 
-      if (tournament.status !== 'completed' || !tournament.results) {
+      // Archived tournaments keep their published results.
+      if (!['completed', 'archived'].includes(tournament.status) || !tournament.results) {
         return res.status(404).json({ error: "Tournament results not available" });
       }
 
@@ -652,7 +734,9 @@ export async function registerRoutes(app: Express): Promise<void> {
 
   // Registration validation schemas
   const registrationParticipantSchema = z.object({
-    name: z.string().min(1, "Name is required").max(50, "Name too long"),
+    name: z.string({ error: "Name is required" })
+      .transform(normalizePlayerName)
+      .pipe(z.string().min(1, "Name is required").max(50, "Name too long")),
     email: z.string().email("Invalid email").optional(),
     playtomicRating: z.number().min(0, "Rating cannot be below 0").max(7, "Rating cannot exceed 7").nullable().optional(),
   });
@@ -673,6 +757,29 @@ export async function registerRoutes(app: Express): Promise<void> {
       if (!tournament) {
         return res.status(404).json({ error: "Tournament not found" });
       }
+      if (tournament.status !== "active") {
+        return res.status(409).json({ error: `Registration cannot be opened for a ${tournament.status} tournament` });
+      }
+      if (Array.isArray(tournament.schedule) && tournament.schedule.length > 0) {
+        return res.status(409).json({ error: "This tournament already has a schedule, so registration cannot be opened" });
+      }
+
+      const participantLimit = maxParticipants === undefined || maxParticipants === null || maxParticipants === ""
+        ? tournament.playersCount
+        : maxParticipants;
+      const registeredCount = (tournament.registeredParticipants ?? []).length;
+      if (
+        !Number.isInteger(participantLimit) ||
+        participantLimit < Math.max(TOURNAMENT_CONFIG.MIN_PLAYERS, registeredCount) ||
+        participantLimit > TOURNAMENT_CONFIG.MAX_PLAYERS
+      ) {
+        return res.status(400).json({
+          error: `Maximum participants must be a whole number from ${Math.max(TOURNAMENT_CONFIG.MIN_PLAYERS, registeredCount)} to ${TOURNAMENT_CONFIG.MAX_PLAYERS}`,
+        });
+      }
+      if (registrationDeadline && Number.isNaN(new Date(registrationDeadline).getTime())) {
+        return res.status(400).json({ error: "Invalid registration deadline" });
+      }
 
       // Generate registration ID
       const registrationId = await storage.generateRegistrationId(id);
@@ -680,7 +787,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       // Update tournament with registration settings
       const updatedTournament = await storage.updateTournament(id, {
         tournamentMode: 'registration',
-        maxParticipants: maxParticipants || tournament.playersCount,
+        maxParticipants: participantLimit,
         registrationStatus: 'open',
         registrationDeadline: registrationDeadline ? new Date(registrationDeadline) : null
       });
@@ -688,7 +795,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       res.json({ 
         registrationId, 
         registrationUrl: `/register/${registrationId}`,
-        tournament: updatedTournament 
+        tournament: updatedTournament ? toManagerTournament(updatedTournament) : updatedTournament,
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -769,7 +876,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       res.json(participant);
     } catch (error: any) {
       if (error.name === 'ZodError') {
-        return res.status(400).json({ error: error.issues?.[0]?.message ?? "Invalid registration" });
+        return res.status(400).json({ error: zodMessage(error, "Invalid registration") });
       }
       res.status(500).json({ error: error.message });
     }
@@ -789,7 +896,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       res.json(participant);
     } catch (error: any) {
       if (error.name === 'ZodError') {
-        return res.status(400).json({ error: error.issues?.[0]?.message ?? "Invalid participant" });
+        return res.status(400).json({ error: zodMessage(error, "Invalid participant") });
       }
       if (error.message === "Tournament not found") {
         return res.status(404).json({ error: error.message });
@@ -842,7 +949,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       res.json(updatedParticipant);
     } catch (error: any) {
       if (error.name === 'ZodError') {
-        return res.status(400).json({ error: error.issues?.[0]?.message ?? "Invalid participant update" });
+        return res.status(400).json({ error: zodMessage(error, "Invalid participant update") });
       }
       res.status(500).json({ error: error.message });
     }
@@ -862,7 +969,7 @@ export async function registerRoutes(app: Express): Promise<void> {
         return res.status(404).json({ error: "Tournament not found" });
       }
       
-      res.json(tournament);
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
       // Refusing to convert (already scheduled / too few players) is a
       // conflict with the current state, not a server failure.
@@ -882,7 +989,16 @@ export async function registerRoutes(app: Express): Promise<void> {
       if (!['open', 'closed', 'full'].includes(status)) {
         return res.status(400).json({ error: "Invalid registration status" });
       }
-      
+
+      const existing = await storage.getTournament(tournamentId);
+      if (!existing) {
+        return res.status(404).json({ error: "Tournament not found" });
+      }
+      const hasSchedule = Array.isArray(existing.schedule) && existing.schedule.length > 0;
+      if (status !== 'closed' && (existing.status !== 'active' || existing.tournamentMode !== 'registration' || hasSchedule)) {
+        return res.status(409).json({ error: "Registration can only be reopened for an active tournament that has no schedule yet" });
+      }
+
       const tournament = await storage.updateRegistrationStatus(tournamentId, status);
       
       if (!tournament) {
@@ -891,7 +1007,7 @@ export async function registerRoutes(app: Express): Promise<void> {
       
       // Real-time updates handled by client polling
       
-      res.json(tournament);
+      res.json(toManagerTournament(tournament));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }

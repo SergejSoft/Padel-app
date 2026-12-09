@@ -21,6 +21,14 @@ export function setupAuth(app: Express) {
   );
 }
 
+// Express 4 does not catch rejected promises from async handlers: an uncaught
+// database error would crash the whole process. Forward it to next() instead.
+function catchAsync(handler: RequestHandler): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
+}
+
 export function getUserId(req: Request): string | null {
   if (isLocalAuthEnabled()) {
     return getLocalUserId(req.headers.authorization);
@@ -37,7 +45,7 @@ export const isAuthenticated: RequestHandler = (req, res, next) => {
 };
 
 // Check if user is admin
-export const isAdmin: RequestHandler = async (req, res, next) => {
+export const isAdmin: RequestHandler = catchAsync(async (req, res, next) => {
   const userId = getUserId(req);
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
@@ -49,10 +57,10 @@ export const isAdmin: RequestHandler = async (req, res, next) => {
   }
 
   return next();
-};
+});
 
 // Check if user can create and organize tournaments
-export const isOrganizer: RequestHandler = async (req, res, next) => {
+export const isOrganizer: RequestHandler = catchAsync(async (req, res, next) => {
   const userId = getUserId(req);
   if (!userId) {
     return res.status(401).json({ message: "Unauthorized" });
@@ -64,13 +72,13 @@ export const isOrganizer: RequestHandler = async (req, res, next) => {
   }
 
   return next();
-};
+});
 
 // Check if user owns resource or is admin
 export const isOwnerOrAdmin = (
   getResourceOwnerId: (req: any) => Promise<string | string[] | null>,
 ): RequestHandler => {
-  return async (req, res, next) => {
+  return catchAsync(async (req, res, next) => {
     const userId = getUserId(req);
     if (!userId) {
       return res.status(401).json({ message: "Unauthorized" });
@@ -90,5 +98,5 @@ export const isOwnerOrAdmin = (
     }
 
     return res.status(403).json({ message: "Access denied" });
-  };
+  });
 };

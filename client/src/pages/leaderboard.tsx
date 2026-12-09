@@ -11,6 +11,35 @@ import { useAuth as useClerkAuth } from "@/lib/auth";
 import { fetchTournamentView, isTournamentAccessError } from "@/lib/tournament-access";
 import { TournamentAccessGate } from "@/components/tournament-access-gate";
 import type { PlayerStats } from "@shared/schema";
+import type { FinalStanding } from "@shared/final-results";
+import { RANKING_RULE, assignRanks, cutTieNotice, finalsGroups, ordinal, type Ranked } from "@shared/ranking";
+
+/** A stored result row. Results saved before draws were tracked lack the record fields. */
+type StoredResult = PlayerStats & Partial<Pick<FinalStanding, "rank" | "matchesDrawn" | "matchesLost">>;
+type Standing = Ranked<StoredResult & { matchesDrawn: number; matchesLost: number }>;
+
+/**
+ * Fills in draws and losses for old stored results. Draws are counted from the
+ * scored schedule when it is available (old rows counted a draw as neither a
+ * win nor anything else); without it, every non-win is shown as a loss.
+ */
+function withRecord(results: readonly StoredResult[], rounds: readonly any[] | undefined): Array<StoredResult & { matchesDrawn: number; matchesLost: number }> {
+  const drawsFromRounds = new Map<string, number>();
+  for (const round of rounds ?? []) {
+    for (const match of round?.matches ?? []) {
+      const score = match?.score;
+      if (!score || score.team1Score !== score.team2Score) continue;
+      for (const player of [...(match.team1 ?? []), ...(match.team2 ?? [])]) {
+        drawsFromRounds.set(player, (drawsFromRounds.get(player) ?? 0) + 1);
+      }
+    }
+  }
+  return results.map((row) => {
+    const matchesDrawn = row.matchesDrawn ?? drawsFromRounds.get(row.player) ?? 0;
+    const matchesLost = row.matchesLost ?? Math.max(0, row.matchesPlayed - row.matchesWon - matchesDrawn);
+    return { ...row, matchesDrawn, matchesLost };
+  });
+}
 
 interface LeaderboardData {
   tournamentId: number;
@@ -20,7 +49,7 @@ interface LeaderboardData {
   tournamentLocation: string;
   courtsCount: number;
   pointsPerMatch: number;
-  results: PlayerStats[];
+  results: StoredResult[];
   finalScores: any[];
   /** Schedule with each match's saved score attached. */
   rounds?: any[];
@@ -85,10 +114,12 @@ export default function Leaderboard() {
     );
   }
 
-  const sortedResults = [...leaderboardData.results].sort((a, b) => b.totalPoints - a.totalPoints);
-  const bestFour = sortedResults.slice(0, 4);
-  const worstFour = sortedResults.slice(4, 8);
-  const remaining = sortedResults.slice(8);
+  const ranked: Standing[] = assignRanks(withRecord(leaderboardData.results ?? [], leaderboardData.rounds));
+  const { championship, consolation, rest, cutTies } = finalsGroups(ranked);
+  const lastRank = ranked.length > 0 ? ranked[ranked.length - 1].rank : 0;
+  const restLabel = rest.length > 0
+    ? (rest[0].rank === lastRank ? `Ranked ${ordinal(rest[0].rank)}` : `Ranked ${ordinal(rest[0].rank)}–${ordinal(lastRank)}`)
+    : "";
 
   const getRankIcon = (rank: number) => {
     switch (rank) {
@@ -100,7 +131,7 @@ export default function Leaderboard() {
     }
   };
 
-  const PlayerCard = ({ player, rank, isTop }: { player: PlayerStats; rank: number; isTop: boolean | null }) => (
+  const PlayerCard = ({ player, isTop }: { player: Standing; isTop: boolean | null }) => (
     <Card className={
       isTop === true
         ? 'border-green-200 bg-green-50/50'
@@ -111,14 +142,14 @@ export default function Leaderboard() {
       <CardContent className="p-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            {getRankIcon(rank)}
+            {getRankIcon(player.rank)}
             <div>
               <div className="font-semibold text-lg">{player.player}</div>
               <div className="text-sm text-muted-foreground">
-                {player.matchesPlayed} matches • {player.matchesWon}W-{player.matchesPlayed - player.matchesWon}L
+                {player.matchesPlayed} matches • {player.matchesWon}W-{player.matchesDrawn}D-{player.matchesLost}L
               </div>
               <div className="text-xs text-muted-foreground">
-                {player.setsWon} sets won • {player.winPercentage.toFixed(1)}% win rate
+                {player.winPercentage.toFixed(1)}% win rate
               </div>
             </div>
           </div>
@@ -136,7 +167,7 @@ export default function Leaderboard() {
       <div className="max-w-4xl mx-auto p-6">
         {/* Header */}
         <div className="text-center mb-8">
-          <div className="flex items-center justify-center gap-3 mb-4">
+          <div className="flex flex-wrap items-center justify-center gap-3 mb-4">
             <Trophy className="h-8 w-8 text-yellow-500" />
             <h1 className="text-3xl font-bold text-gray-900">{leaderboardData.tournamentName}</h1>
             <Badge variant="default" className="bg-green-600">Final Results</Badge>
@@ -175,7 +206,7 @@ export default function Leaderboard() {
         </div>
 
         {/* Action Buttons */}
-        <div className="flex justify-center gap-4 mb-8">
+        <div className="flex flex-wrap justify-center gap-4 mb-8">
           <Link href="/">
             <Button variant="outline">
               <ArrowLeft className="h-4 w-4 mr-2" />
@@ -192,60 +223,54 @@ export default function Leaderboard() {
         <div className="space-y-8">
           {/* Championship Finals */}
           <div>
-            <div className="flex items-center gap-2 mb-6">
+            <div className="flex flex-wrap items-center gap-2 mb-6">
               <Trophy className="h-6 w-6 text-green-600" />
               <h2 className="text-2xl font-semibold text-green-900">Championship Finals</h2>
               <Badge variant="default" className="bg-green-600">Top 4 Players</Badge>
             </div>
+            {cutTies.length > 0 && (
+              <Alert className="mb-4 border-amber-300 bg-amber-50 text-amber-900">
+                <AlertDescription className="space-y-1">
+                  {cutTies.map((tie) => (
+                    <div key={tie.cut}>{cutTieNotice(tie)}</div>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
             <div className="space-y-3">
-              {bestFour.map((player, index) => (
-                <PlayerCard 
-                  key={player.player} 
-                  player={player} 
-                  rank={index + 1} 
-                  isTop={true}
-                />
+              {championship.map((player) => (
+                <PlayerCard key={player.player} player={player} isTop={true} />
               ))}
             </div>
           </div>
 
           {/* Consolation Finals */}
-          {worstFour.length > 0 && (
+          {consolation.length > 0 && (
             <div>
-              <div className="flex items-center gap-2 mb-6">
+              <div className="flex flex-wrap items-center gap-2 mb-6">
                 <Medal className="h-6 w-6 text-orange-600" />
                 <h2 className="text-2xl font-semibold text-orange-900">Consolation Finals</h2>
-                <Badge variant="secondary" className="bg-orange-100 text-orange-800">Bottom 4 Players</Badge>
+                <Badge variant="secondary" className="bg-orange-100 text-orange-800">Ranked 5th–8th</Badge>
               </div>
               <div className="space-y-3">
-                {worstFour.map((player, index) => (
-                  <PlayerCard 
-                    key={player.player} 
-                    player={player} 
-                    rank={index + 5} 
-                    isTop={false}
-                  />
+                {consolation.map((player) => (
+                  <PlayerCard key={player.player} player={player} isTop={false} />
                 ))}
               </div>
             </div>
           )}
 
           {/* Everyone else, so no player disappears from the standings */}
-          {remaining.length > 0 && (
+          {rest.length > 0 && (
             <div>
-              <div className="flex items-center gap-2 mb-6">
+              <div className="flex flex-wrap items-center gap-2 mb-6">
                 <Award className="h-6 w-6 text-gray-500" />
                 <h2 className="text-2xl font-semibold text-gray-900">Final Standings</h2>
-                <Badge variant="outline">Ranked 9th onwards</Badge>
+                <Badge variant="outline">{restLabel}</Badge>
               </div>
               <div className="space-y-3">
-                {remaining.map((player, index) => (
-                  <PlayerCard
-                    key={player.player}
-                    player={player}
-                    rank={index + 9}
-                    isTop={null}
-                  />
+                {rest.map((player) => (
+                  <PlayerCard key={player.player} player={player} isTop={null} />
                 ))}
               </div>
             </div>
@@ -259,9 +284,15 @@ export default function Leaderboard() {
           </CardHeader>
           <CardContent className="text-sm text-blue-800 space-y-2">
             <div><strong>Format:</strong> American Format Padel Tournament</div>
-            <div><strong>Scoring System:</strong> 3 points for match win + 1 point per set won</div>
-            <div><strong>Championship Finals:</strong> Top 4 players (ranked 1st-4th)</div>
-            <div><strong>Consolation Finals:</strong> Bottom 4 players (ranked 5th-8th)</div>
+            <div>
+              <strong>Scoring:</strong> each match is played to {leaderboardData.pointsPerMatch} points, and every player
+              keeps the points their team wins in each match.
+            </div>
+            <div><strong>Ranking:</strong> {RANKING_RULE}</div>
+            <div><strong>Championship Finals:</strong> top 4 players (ranked 1st–4th)</div>
+            {consolation.length > 0 && (
+              <div><strong>Consolation Finals:</strong> players ranked 5th–8th</div>
+            )}
           </CardContent>
         </Card>
 

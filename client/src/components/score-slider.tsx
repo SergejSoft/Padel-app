@@ -14,7 +14,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, isApiError } from "@/lib/queryClient";
 import { TOURNAMENT_CONFIG } from "@shared/tournament-config";
 import { cn } from "@/lib/utils";
 
@@ -63,15 +63,35 @@ export function ScoreSlider({
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
-  const hasScore = score !== null || saveState !== "idle";
+  const hasScore = score !== null || saveState === "dirty" || saveState === "saving" || saveState === "saved";
   const team1Score = pointsPerMatch - team2Score;
+  // The value this slider last saved, so "Saved" is only shown while the
+  // server still holds it.
+  const lastSaved = useRef<{ team1Score: number; team2Score: number } | null>(null);
 
   // Follow the server value when it changes underneath us (another organizer,
   // a refetch), but never while the user is mid-edit.
   useEffect(() => {
     if (saveState === "dirty" || saveState === "saving") return;
     setTeam2Score(score?.team2Score ?? half);
+    if (saveState === "saved") {
+      const saved = lastSaved.current;
+      const stillSaved =
+        saved !== null &&
+        score !== null &&
+        score.team1Score === saved.team1Score &&
+        score.team2Score === saved.team2Score;
+      if (!stillSaved) {
+        lastSaved.current = null;
+        setSaveState("idle");
+      }
+    }
   }, [score?.team1Score, score?.team2Score, half, saveState]);
+
+  const refreshTournament = () => {
+    queryClient.invalidateQueries({ queryKey: ["/api/tournaments", tournamentId] });
+    queryClient.invalidateQueries({ queryKey: ["/api/shared"] });
+  };
 
   const saveMutation = useMutation({
     mutationFn: async (next: { team1Score: number; team2Score: number }) => {
@@ -83,6 +103,7 @@ export function ScoreSlider({
     },
     onMutate: () => setSaveState("saving"),
     onSuccess: (_data, next) => {
+      lastSaved.current = next;
       setSaveState("saved");
       onScoreChange(next.team1Score, next.team2Score);
       queryClient.invalidateQueries({ queryKey: ["/api/tournaments", tournamentId] });
@@ -91,6 +112,9 @@ export function ScoreSlider({
     onError: (error: Error) => {
       setSaveState("error");
       setTeam2Score(score?.team2Score ?? half);
+      // 409: the tournament is no longer open for scores (completed, cancelled,
+      // archived). Refetch so the page switches to its read-only view.
+      if (isApiError(error) && error.status === 409) refreshTournament();
       toast({
         title: "Score not saved",
         description: error.message,
@@ -110,6 +134,7 @@ export function ScoreSlider({
     },
     onSuccess: () => {
       // Back to the unscored look; the parent drops the score so `hasScore` turns false.
+      lastSaved.current = null;
       setSaveState("idle");
       setTeam2Score(half);
       onScoreReset();
@@ -118,6 +143,7 @@ export function ScoreSlider({
       toast({ title: "Score reset", description: `Game ${gameNumber} can be scored again.` });
     },
     onError: (error: Error) => {
+      if (isApiError(error) && error.status === 409) refreshTournament();
       toast({
         title: "Score not reset",
         description: error.message,
